@@ -20,6 +20,7 @@ packages = ["src/brain_mcp"]
 
 [dependency-groups]
 dev = [
+    "markdown>=3.6", # tests render site/brain_lists.py; the build gets it with MkDocs
     "pytest>=8.0",
     "pytest-asyncio>=0.24",
     "ruff>=0.6",

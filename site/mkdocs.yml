@@ -18,6 +18,13 @@ theme:
       scheme: default
     - media: "(prefers-color-scheme: dark)"
       scheme: slate
+# The brain's lists are written for CommonMark: a list may start right under a
+# paragraph, and nested items are indented 2 spaces (or 3, or 4). brain_lists
+# (site/brain_lists.py) rewrites them into the shape Python-Markdown expects;
+# sane_lists keeps a bulleted and a numbered list from merging into one.
+markdown_extensions:
+  - sane_lists
+  - brain_lists
 extra_css:
   - extra.css
 # The brain's HTML pages are published as written, beside its notes; nginx and

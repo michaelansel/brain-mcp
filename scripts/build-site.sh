@@ -49,7 +49,8 @@ cp -R "$repo/site/overrides" "$work/overrides"
 uv run --quiet --project "$repo" --frozen python "$repo/scripts/site_pages.py" "$work/docs" "$BRAIN_ROOT" "$sha" "$now"
 
 # Material prints a banner about MkDocs 2.0 on every build; this is pinned to 1.x.
-NO_MKDOCS_2_WARNING=1 uvx --from mkdocs==1.6.1 --with mkdocs-material==9.7.7 --with mkdocs-awesome-nav==3.3.0 mkdocs build --quiet -f "$work/mkdocs.yml" -d "$site_dir/$release"
+# PYTHONPATH makes site/brain_lists.py importable as a Markdown extension.
+PYTHONPATH="$repo/site" NO_MKDOCS_2_WARNING=1 uvx --from mkdocs==1.6.1 --with mkdocs-material==9.7.7 --with mkdocs-awesome-nav==3.3.0 mkdocs build --quiet -f "$work/mkdocs.yml" -d "$site_dir/$release"
 
 # The list of files a phone saves for offline reading, and the service worker
 # that saves them. BRAIN_SITE_OFFLINE=0 publishes one that deletes them instead.

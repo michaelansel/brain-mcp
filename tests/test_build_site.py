@@ -28,6 +28,7 @@ while [ $# -gt 0 ]; do
     shift
 done
 [ -n "${FAKE_UVX_FAIL:-}" ] && exit 1
+[ -n "${FAKE_UVX_LOG:-}" ] && echo "PYTHONPATH=${PYTHONPATH:-}" > "$FAKE_UVX_LOG"
 mkdir -p "$out"
 cp -R "$(dirname "$config")/docs/." "$out/"
 cp "$config" "$out/mkdocs.yml"
@@ -466,6 +467,15 @@ def test_a_brain_file_named_index_html_is_never_published(brain, build):
     assert not (current / "inbox" / "index.html").exists()
     assert not (current / "areas" / "INDEX.HTML").exists()
     assert "Big idea" in (current / "inbox" / "index.md").read_text()  # the folder page still is
+
+
+def test_mkdocs_can_import_the_list_extension(brain, build, tmp_path):
+    log = tmp_path / "uvx.log"
+    assert build(FAKE_UVX_LOG=str(log)).returncode == 0
+    site_dir = SCRIPT.parent.parent / "site"
+    assert log.read_text().strip() == f"PYTHONPATH={site_dir}"
+    assert (site_dir / "brain_lists.py").exists()
+    assert "- brain_lists" in (site_dir / "mkdocs.yml").read_text()
 
 
 def test_html_is_not_excluded_from_the_site():

@@ -137,6 +137,13 @@ BRAIN_MCP_POST_COMMIT_CMD=/path/to/brain-mcp/scripts/build-site.sh
   doesn't have into the build only: an index for each folder, listing its
   notes by title, newest first, under the folder's `summary.md` if it has one,
   and a landing page. A folder's own `index.md` or `README.md` is kept.
+- **Lists read as written.** Notes are written for CommonMark: a list can
+  start right under a paragraph, and nested items are indented 2 spaces (or
+  3, or 4). MkDocs's Python-Markdown wants a blank line first and exactly 4
+  spaces per level, so `site/brain_lists.py` rewrites list lines into that
+  shape during the build, including inside blockquotes. Code, tables and
+  everything outside lists are left as written. One gap remains: a code fence
+  inside a list item still shows as inline code.
 - **Says how fresh it is.** The landing page names the commit and build time,
   lists the projects with commits in the last week, and lists the 20 most
   recently changed notes by title under the day they changed. A failed build leaves the last
