@@ -166,6 +166,13 @@ BRAIN_MCP_POST_COMMIT_CMD=/path/to/brain-mcp/scripts/build-site.sh
   than saving the login page. On an iPhone, add it to the home screen
   (`manifest.webmanifest` makes it a standalone app, whose storage Safari does
   not evict after 7 days of disuse); re-add it once if it was added before this.
+- **The home-screen app keeps your place.** iOS ends a backgrounded
+  home-screen app to free memory, and the next launch opens `start_url`, the
+  landing page. Each page records its path and scroll position in
+  `localStorage` when shown and when the app goes to the background; a launch
+  that lands on the landing page (told apart from tapping through to it by an
+  empty `sessionStorage`) goes back to that page instead. Only in standalone
+  mode, never in a browser tab. The script is in `site/overrides/main.html`.
 - **If the saved copy gets stuck:** the "Reset saved copy" link at the foot of
   every page (`/site/reset/`, which the worker never handles) deletes it and
   starts over. To clear it on every device without touching them, rebuild with
