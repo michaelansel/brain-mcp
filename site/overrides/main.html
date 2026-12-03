@@ -15,8 +15,9 @@
       remembers itself and how far down it was scrolled, and a launch that
       lands on the landing page goes back there instead. A launch is told
       apart from tapping through to the landing page by sessionStorage, which
-      a relaunch starts empty. In head, so the landing page is replaced before
-      it draws. Not on the 404 page (it has no `page`): a missing note is never
+      a relaunch starts empty. Browser tabs skip all of it, so they never move
+      the app's place or get moved themselves. In head, so the landing page is
+      replaced before it draws. Not on the 404 page (it has no `page`): a missing note is never
       the place to go back to, and its base_url is not the site root. -#}
   {% if page %}
   <script>
@@ -26,10 +27,12 @@
       const SCROLL = "brain-scroll"; // sessionStorage: where to scroll the restored page
       const root = new URL("{{ base_url }}/", location.href).pathname;
       const app = navigator.standalone === true || matchMedia("(display-mode: standalone)").matches;
+      // Only the home-screen app: a browser tab neither reads nor writes any of this.
+      if (!app) return;
       try {
         const launch = !sessionStorage.getItem(SEEN);
         sessionStorage.setItem(SEEN, "1");
-        if (app && launch && location.pathname === root && !location.hash) {
+        if (launch && location.pathname === root && !location.hash) {
           const place = JSON.parse(localStorage.getItem(PLACE) || "null");
           const to = place && typeof place.path === "string" && new URL(place.path, location.href);
           if (to && to.origin === location.origin && to.pathname.startsWith(root) && to.pathname !== root) {

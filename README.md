@@ -172,7 +172,8 @@ BRAIN_MCP_POST_COMMIT_CMD=/path/to/brain-mcp/scripts/build-site.sh
   `localStorage` when shown and when the app goes to the background; a launch
   that lands on the landing page (told apart from tapping through to it by an
   empty `sessionStorage`) goes back to that page instead. Only in standalone
-  mode, never in a browser tab. The script is in `site/overrides/main.html`.
+  mode: a browser tab neither saves its place nor is redirected. The script
+  is in `site/overrides/main.html`.
 - **If the saved copy gets stuck:** the "Reset saved copy" link at the foot of
   every page (`/site/reset/`, which the worker never handles) deletes it and
   starts over. To clear it on every device without touching them, rebuild with
