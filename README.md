@@ -181,6 +181,23 @@ BRAIN_MCP_POST_COMMIT_CMD=/path/to/brain-mcp/scripts/build-site.sh
   always fetch `sw.js` from the server, and that one deletes the copy and
   unregisters itself on each device's next online open. The next ordinary
   build turns offline back on. Failing both, delete the home-screen icon.
+- **Measuring what reading it is like.** The service worker keeps a record of
+  each page open: how the page was served (`saved`, `network`, or for an
+  answer that did not come in time `saved-offline`, `saved-slow`,
+  `saved-login`), what the `version.txt` check found and how long it took, and
+  how long the worker took to answer. The page adds its own timings (first
+  byte, first paint, load) and whether it ran as the home-screen app. Each
+  background sync records how many files the build changed and in which
+  top-level folders, the bytes saved, how long it took, and how it ended.
+  Records hold paths and timings, never a note's text. They wait in the
+  worker's storage, offline included (the newest 300), and go to
+  `/site/beacon` when the server answers. nginx answers that with an empty
+  204 and writes each request to `/var/log/nginx/brain-rum.log`, with the
+  reader's login and browser (`brain_rum` in `gateway/deploy/nginx.conf`).
+  Nothing else stores them. To read them, on the server:
+  `python3 scripts/rum-report.py [--days 7]`. It reports how pages were
+  served, time to first paint by how they were served, which way they were
+  opened, and how much each day's syncs downloaded.
 - **Tabs, no sidebar.** The tabs are the folders named in `site/nav.yml`; the
   landing page's "Everything" lists every top-level folder and note, tabbed or
   not. There is no navigation sidebar (on a phone, the ☰ drawer): Material

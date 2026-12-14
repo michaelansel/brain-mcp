@@ -18,12 +18,21 @@
 // header to every copy it hands out, saved ones included. Without that, a page
 // shown offline would run its script on the site's origin, with this worker's
 // caches in reach. tests/test_build_site.py checks the two policies match.
+//
+// It also keeps a record of how each page open went, for the site's owner to
+// see what reading it is like (see note() and the README's "Measuring"): how
+// the page was served, how long that took, and what each sync downloaded. The
+// records wait in STATE, offline included, and go to the site's own beacon,
+// which nginx writes to a log on the server. No note's text is in them.
 const CONTENT = "brain-content"; // the saved files, kept across builds
 const STATE = "brain-state"; // what the saved files are: see load()
 const BUDGET = 800; // ms to wait for version.txt before using the saved copy
 const TIMEOUT = 5000; // ms to wait for a changed file before using the saved one
 const PARALLEL = 6;
 const SEARCH = "search/search_index.json";
+const BEACON = "beacon"; // nginx logs what is sent here: see gateway/deploy/nginx.conf
+const RUM_KEEP = 300; // records kept while they cannot be sent; the oldest go first
+const RUM_URL = 3000; // most characters of records in one beacon request
 const SANDBOX =
   "sandbox allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-modals allow-downloads";
 const root = new URL("./", self.location); // the site root, wherever it is mounted
@@ -34,9 +43,11 @@ const at = (path) => new URL(path, root).href;
 //   want:   path -> hash in the newest build seen (its offline.json)
 //   wanted: hash of that offline.json, which is what version.txt names
 //   synced: the build held completely, if any
+//   rum:    records not yet sent to the beacon: see note()
 let state = null;
 let latest = null; // the newest navigation's check(), for the requests it causes: see respond()
 let syncing = null;
+let flushing = null;
 const served = new Map(); // client id -> hash of the page it was given
 
 // Saves the site before taking over, as far as it can: a device with no copy
@@ -69,6 +80,7 @@ self.addEventListener("fetch", (event) => {
   if (event.request.method !== "GET" || !url.href.startsWith(root.href)) return;
   // What the freshness check itself reads, and the banner's way to the login.
   if (url.href === at("version.txt") || url.href === at("offline.json")) return;
+  if (url.href.startsWith(at(BEACON))) return;
   if (url.searchParams.has("network")) return;
   // Material's bundles have content hashes in their names; a saved one is current.
   if (url.href.startsWith(at("assets/"))) {
@@ -92,7 +104,36 @@ function sandbox(href, res) {
   return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
 }
 
+// Serves the request, and for a page open records how: see note().
 async function respond(event) {
+  const start = Date.now();
+  const [res, how, pending] = await serve(event);
+  if (event.request.mode === "navigate") {
+    const ms = Date.now() - start;
+    const record = async () => {
+      // What the server's answer turned out to be, even if it came too late.
+      await Promise.race([pending.result, new Promise((r) => setTimeout(r, 10000))]);
+      await note({
+        k: "open",
+        t: start,
+        c: short(event.resultingClientId),
+        p: pathOf(event.request.url),
+        how,
+        fresh: pending.fresh ?? "none",
+        vms: pending.vms ?? null,
+        ms,
+        st: res ? res.status : 0,
+      });
+    };
+    event.waitUntil(record().catch(() => {}));
+  }
+  return res;
+}
+
+// The response, and how it was chosen: "saved" (the saved copy, current),
+// "network", or for an answer that did not come in time "saved-offline",
+// "saved-slow", "saved-login", "network-offline" and so on.
+async function serve(event) {
   const request = event.request;
   const navigate = request.mode === "navigate";
   // One check per page opened. The page's own requests follow right behind it
@@ -101,10 +142,19 @@ async function respond(event) {
   // per request; once version.txt has answered, it is worth waiting for the
   // rest (a newer build's offline.json), since the server is plainly there.
   if (navigate || !latest) {
-    const pending = { deadline: Date.now() + BUDGET, answered: false };
-    pending.result = check(pending).catch(() => "offline");
+    const pending = { began: Date.now(), deadline: Date.now() + BUDGET, answered: false };
+    pending.result = check(pending)
+      .catch(() => "offline")
+      .then((fresh) => (pending.fresh = fresh));
     latest = pending;
-    event.waitUntil(pending.result.then((fresh) => fresh === "newer" && sync()).catch(() => {}));
+    event.waitUntil(
+      pending.result
+        .then(async (fresh) => {
+          if (fresh === "newer") await sync().catch(() => {});
+          if (fresh === "current" || fresh === "newer") await flush();
+        })
+        .catch(() => {}),
+    );
   }
   const pending = latest;
   const late = new Promise((r) => setTimeout(r, Math.max(0, pending.deadline - Date.now())));
@@ -119,14 +169,14 @@ async function respond(event) {
     const res = hit || stale;
     if (res) {
       if (navigate) served.set(event.resultingClientId, st.held[path]);
-      return res;
+      return [res, "saved", pending];
     }
     const net = await networkFirst(request, fresh === "newer" ? "" : null);
     if (navigate && net.ok) served.set(event.resultingClientId, st.want[path]);
     if (net.ok && !net.redirected && net.type === "basic" && path in st.want) {
       event.waitUntil(keep(path, net.clone()));
     }
-    return net;
+    return [net, "network", pending];
   }
 
   // Offline, a lapsed login, or a slow answer: the saved copy, saying so.
@@ -134,9 +184,9 @@ async function respond(event) {
   const hit = await saved(request, mark);
   if (hit) {
     if (navigate) served.set(event.resultingClientId, st.held[path]);
-    return hit;
+    return [hit, `saved-${fresh}`, pending];
   }
-  return networkFirst(request, mark);
+  return [await networkFirst(request, mark), `network-${fresh}`, pending];
 }
 
 // "current" if the saved copy is the server's build, "newer" if the server has
@@ -151,6 +201,7 @@ async function check(pending = {}) {
     return "offline";
   }
   pending.answered = true;
+  pending.vms = Date.now() - pending.began;
   if (res.type === "opaqueredirect") return "login";
   if (!res.ok) return "offline";
   const version = (await res.text()).trim();
@@ -192,6 +243,7 @@ async function syncTo(target) {
     .filter((p) => st.held[p] !== st.want[p])
     .sort((a, b) => order(a) - order(b));
   const cache = await caches.open(CONTENT);
+  const done = { t: Date.now(), files: 0, bytes: 0, search: 0 };
   let next = 0;
   let unsaved = 0;
   async function worker() {
@@ -200,16 +252,40 @@ async function syncTo(target) {
       // A redirect means the login has lapsed; stop rather than save the login page.
       const res = await fetch(at(path), { cache: "no-cache", redirect: "error" });
       if (!res.ok) throw new Error(`${path}: ${res.status}`);
-      await put(cache, path, res);
+      const size = await put(cache, path, res);
+      done.files++;
+      done.bytes += size;
+      if (path === SEARCH) done.search = size;
       if (++unsaved % 10 === 0) await store();
     }
   }
+  // What this sync downloaded (bytes as saved, before the wire's compression),
+  // and whether it got to the end: see note().
+  const report = (end, error) =>
+    note({
+      k: "sync",
+      t: done.t,
+      todo: paths.length,
+      where: where(paths),
+      files: done.files,
+      bytes: done.bytes,
+      search: done.search,
+      ms: Date.now() - done.t,
+      end,
+      err: error ? String(error.message || error).slice(0, 80) : undefined,
+    }).catch(() => {});
   try {
     await Promise.all(Array.from({ length: PARALLEL }, worker));
+  } catch (error) {
+    await report("failed", error);
+    throw error;
   } finally {
     await store();
   }
-  if (st.wanted !== target) return target;
+  if (st.wanted !== target) {
+    await report("superseded");
+    return target;
+  }
   for (const path of Object.keys(st.held)) {
     if (!(path in st.want)) {
       await cache.delete(at(path));
@@ -219,6 +295,7 @@ async function syncTo(target) {
   if (Object.keys(st.want).every((p) => st.held[p] === st.want[p])) st.synced = target;
   await store();
   await tell();
+  if (paths.length) await report("done");
   return target;
 }
 
@@ -234,6 +311,85 @@ async function put(cache, path, res) {
   const body = await res.arrayBuffer();
   await cache.put(at(path), new Response(body, { status: res.status, headers: res.headers }));
   (await load()).held[path] = await hash(body);
+  return body.byteLength;
+}
+
+// The page's own measurements (overrides/main.html), sent once it has loaded:
+// they join the "open" record of the same page by `c`, its client id.
+self.addEventListener("message", (event) => {
+  if (event.data?.brain !== "rum" || !event.source) return;
+  const page = event.data.page || {};
+  const number = (v) => (Number.isFinite(v) ? Math.round(v) : null);
+  event.waitUntil(
+    note({
+      k: "page",
+      t: number(page.t),
+      c: short(event.source.id),
+      p: pathOf(event.source.url),
+      nav: String(page.nav || "").slice(0, 16),
+      app: page.app === true,
+      ttfb: number(page.ttfb),
+      fcp: number(page.fcp),
+      dcl: number(page.dcl),
+      load: number(page.load),
+    })
+      .then(() => flush())
+      .catch(() => {}),
+  );
+});
+
+// Keeps a record for the beacon, to be sent when the server can be reached.
+// Records are small and hold paths and timings only.
+async function note(record) {
+  const st = await load();
+  st.rum.push(record);
+  if (st.rum.length > RUM_KEEP) st.rum.splice(0, st.rum.length - RUM_KEEP);
+  await store();
+}
+
+// Sends the waiting records to the beacon, a few to a request, and forgets
+// each batch the server took. Anything else, a lapsed login included, leaves
+// them for next time.
+function flush() {
+  if (!flushing) {
+    flushing = (async () => {
+      const st = await load();
+      while (st.rum.length) {
+        let n = 0;
+        let length = 0;
+        while (n < st.rum.length && (n === 0 || length < RUM_URL)) {
+          length += encodeURIComponent(JSON.stringify(st.rum[n])).length + 3;
+          n++;
+        }
+        if (length > RUM_URL && n > 1) n--;
+        const batch = st.rum.slice(0, n);
+        const url = `${at(BEACON)}?d=${encodeURIComponent(JSON.stringify(batch))}`;
+        const res = await fetch(url, { cache: "no-store", redirect: "error" });
+        if (!res.ok) break;
+        st.rum.splice(0, n);
+        await store();
+      }
+    })()
+      .catch(() => {})
+      .finally(() => (flushing = null));
+  }
+  return flushing;
+}
+
+// How many of these paths are in each top-level folder ("" for the root's
+// own files): enough to see what a build changed, without listing it all.
+function where(paths) {
+  const counts = {};
+  for (const path of paths) {
+    const top = path.includes("/") ? path.slice(0, path.indexOf("/")) : "";
+    counts[top] = (counts[top] || 0) + 1;
+  }
+  return counts;
+}
+
+// Enough of a client id to join records by, and no more.
+function short(id) {
+  return id ? String(id).slice(0, 8) : "";
 }
 
 // Tells each open page whose saved copy has changed since it was shown.
@@ -249,6 +405,7 @@ async function load() {
   if (!state) {
     const res = await (await caches.open(STATE)).match(at("state.json"));
     state = res ? await res.json() : { held: {}, want: {}, wanted: null, synced: null };
+    state.rum ||= [];
   }
   return state;
 }

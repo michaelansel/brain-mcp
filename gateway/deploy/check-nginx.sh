@@ -69,6 +69,7 @@ echo "--- no identity: everything is closed except the OAuth paths"
 check 404 "site"                    /site/
 check 404 "site page"               /site/areas/
 check 404 "brain HTML page"         /site/areas/view.html
+check 404 "beacon"                  "/site/beacon?d=%5B%5D"
 check 404 "site, no slash"          /site
 check 404 "root"                    /
 check 404 "unknown path"            /anything
@@ -101,6 +102,7 @@ echo "--- a site reader: the site, and nothing else"
 check 200 "site"                      /site/ -H "$READER"
 check 200 "site page"                 /site/areas/ -H "$READER"
 check 200 "brain HTML page"           /site/areas/view.html -H "$READER"
+check 204 "beacon"                    "/site/beacon?d=%5B%5D" -H "$READER"
 check 302 "site, no slash"            /site -H "$READER"
 check 302 "root goes to the site"     / -H "$READER"
 check 404 "site as a prefix"          /sitemap -H "$READER"
@@ -117,6 +119,7 @@ echo "--- the allowed identity"
 check 200 "site"                  /site/ -H "$ME"
 check 200 "site page"             /site/areas/ -H "$ME"
 check 200 "brain HTML page"       /site/areas/view.html -H "$ME"
+check 204 "beacon"                "/site/beacon?d=%5B%5D" -H "$ME"
 check 301 "site page, no slash"   /site/areas -H "$ME"
 check 302 "site, no slash"        /site -H "$ME"
 check 302 "root goes to the site" / -H "$ME"
@@ -173,5 +176,18 @@ expect_header /site/areas/view.html Cache-Control "no-cache" "still revalidated"
 expect_header /site/ Content-Security-Policy "" "site index" -H "$ME"
 expect_header /site/areas/ Content-Security-Policy "" "site page" -H "$ME"
 expect_header /site/areas/index.html Content-Security-Policy "" "site page by name" -H "$ME"
+expect_header "/site/beacon?d=%5B%5D" Cache-Control "no-store" "beacon is never cached" -H "$ME"
+
+echo "--- the beacon writes what it is sent to its own log, as JSON"
+records='%5B%7B%22k%22%3A%22check%22%7D%5D'
+"$runtime" exec "$name" curl -s -o /dev/null -H "$ME" "http://127.0.0.1:8000/site/beacon?d=$records"
+logged="$("$runtime" exec "$name" sh -c 'tail -n 1 /var/log/nginx/brain-rum.log' 2>/dev/null || true)"
+if printf '%s' "$logged" | grep -q "\"d\":\"$records\"" &&
+    printf '%s' "$logged" | grep -q '"who":"allowed-email@example.com"'; then
+    printf 'ok    %-58s %s\n' /site/beacon "records logged with who sent them"
+else
+    printf 'FAIL  %-58s %s (got "%s")\n' /site/beacon "records logged with who sent them" "$logged"
+    fail=1
+fi
 
 [ "$fail" -eq 0 ] && echo "all checks passed" || { echo "SOME CHECKS FAILED"; exit 1; }
