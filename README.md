@@ -159,7 +159,11 @@ BRAIN_MCP_POST_COMMIT_CMD=/path/to/brain-mcp/scripts/build-site.sh
   whose hash is unchanged, fetches a changed one the page needs, and saves
   the rest in the background — pages first, the search index last, each
   usable as soon as it is saved, so search runs on the previous index until
-  then. A page whose saved copy changes while it is open offers to reload. If
+  then. Only one worker syncs at a time (a Web Lock), and a new version of
+  `sw.js` takes over at once without syncing in its install: the worker it
+  replaces is usually already syncing the same build, so the site was fetched
+  twice. A device with no worker yet still saves the site before it takes
+  over. A page whose saved copy changes while it is open offers to reload. If
   `version.txt` doesn't answer within 0.8 s, or the login has lapsed, the
   saved copy is shown with a banner saying so (and, for the login, a link
   that goes to the server). A redirect stops a save rather

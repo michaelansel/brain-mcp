@@ -43,20 +43,29 @@ const at = (path) => new URL(path, root).href;
 //   want:   path -> hash in the newest build seen (its offline.json)
 //   wanted: hash of that offline.json, which is what version.txt names
 //   synced: the build held completely, if any
-//   rum:    records not yet sent to the beacon: see note()
 let state = null;
+// Records not yet sent to the beacon (see note()), kept in STATE beside
+// state.json rather than in it: a previous worker still running during an
+// update writes state.json from its own copy, which would drop them.
+let rum = null;
 let latest = null; // the newest navigation's check(), for the requests it causes: see respond()
 let syncing = null;
 let flushing = null;
 const served = new Map(); // client id -> hash of the page it was given
 
-// Saves the site before taking over, as far as it can: a device with no copy
-// yet gets all of it, and one the previous worker saved keeps that copy.
+// A device with no worker yet saves the site before this one takes over. An
+// update takes over at once and keeps the copy the previous worker saved: the
+// previous worker is very likely syncing the same build right now (the page
+// open that fetched this sw.js asked it to), so syncing here too would fetch
+// everything twice, and a long install is one iOS may cut short. The next
+// page open syncs whatever is still missing.
 self.addEventListener("install", (event) => {
   event.waitUntil(
     (async () => {
       await adopt();
-      if ((await check().catch(() => "offline")) === "newer") await sync().catch(() => {});
+      if (!self.registration?.active && (await check().catch(() => "offline")) === "newer") {
+        await sync().catch(() => {});
+      }
       await self.skipWaiting();
     })(),
   );
@@ -225,15 +234,36 @@ async function check(pending = {}) {
 // Saves every file whose hash differs from the newest build's, then forgets
 // files the build no longer has. A failure stops it with what was saved so
 // far kept. If a newer build turns up meanwhile, it starts over on that one.
+//
+// Only one worker syncs at a time: during an update the previous worker and
+// this one share the saved copy, and both may be asked. The one that has to
+// wait first takes in what the other saved, so it fetches only the rest.
 function sync() {
   if (!syncing) {
-    syncing = (async () => {
+    syncing = exclusively("brain-sync", async () => {
+      await adoptSaved();
       let target;
       do target = await syncTo((await load()).wanted);
       while (target !== (await load()).wanted);
-    })().finally(() => (syncing = null));
+    }).finally(() => (syncing = null));
   }
   return syncing;
+}
+
+// Runs `task` holding the named lock, if the browser has Web Locks.
+function exclusively(name, task) {
+  const locks = self.navigator?.locks;
+  return locks ? locks.request(name, task) : task();
+}
+
+// Takes in what another worker has saved since this one loaded the state: the
+// files in the saved copy are whatever was saved last, by either worker.
+async function adoptSaved() {
+  const st = await load();
+  const res = await (await caches.open(STATE)).match(at("state.json"));
+  if (!res) return;
+  const saved = await res.json();
+  Object.assign(st.held, saved.held || {});
 }
 
 async function syncTo(target) {
@@ -341,10 +371,26 @@ self.addEventListener("message", (event) => {
 // Keeps a record for the beacon, to be sent when the server can be reached.
 // Records are small and hold paths and timings only.
 async function note(record) {
-  const st = await load();
-  st.rum.push(record);
-  if (st.rum.length > RUM_KEEP) st.rum.splice(0, st.rum.length - RUM_KEEP);
-  await store();
+  const list = await records();
+  list.push(record);
+  if (list.length > RUM_KEEP) list.splice(0, list.length - RUM_KEEP);
+  await keepRecords();
+}
+
+async function records() {
+  if (!rum) {
+    const res = await (await caches.open(STATE)).match(at("rum.json"));
+    rum = res ? await res.json() : [];
+    // The first version kept them in state.json.
+    const st = await load();
+    if (Array.isArray(st.rum)) rum.unshift(...st.rum);
+    delete st.rum;
+  }
+  return rum;
+}
+
+async function keepRecords() {
+  await (await caches.open(STATE)).put(at("rum.json"), new Response(JSON.stringify(rum || [])));
 }
 
 // Sends the waiting records to the beacon, a few to a request, and forgets
@@ -353,21 +399,25 @@ async function note(record) {
 function flush() {
   if (!flushing) {
     flushing = (async () => {
-      const st = await load();
-      while (st.rum.length) {
+      const list = await records();
+      while (list.length) {
         let n = 0;
         let length = 0;
-        while (n < st.rum.length && (n === 0 || length < RUM_URL)) {
-          length += encodeURIComponent(JSON.stringify(st.rum[n])).length + 3;
+        while (n < list.length && (n === 0 || length < RUM_URL)) {
+          length += encodeURIComponent(JSON.stringify(list[n])).length + 3;
           n++;
         }
         if (length > RUM_URL && n > 1) n--;
-        const batch = st.rum.slice(0, n);
+        const batch = list.slice(0, n);
         const url = `${at(BEACON)}?d=${encodeURIComponent(JSON.stringify(batch))}`;
         const res = await fetch(url, { cache: "no-store", redirect: "error" });
         if (!res.ok) break;
-        st.rum.splice(0, n);
-        await store();
+        // Not splice(0, n): note() may have dropped the oldest meanwhile.
+        for (const sent of batch) {
+          const i = list.indexOf(sent);
+          if (i >= 0) list.splice(i, 1);
+        }
+        await keepRecords();
       }
     })()
       .catch(() => {})
@@ -405,7 +455,6 @@ async function load() {
   if (!state) {
     const res = await (await caches.open(STATE)).match(at("state.json"));
     state = res ? await res.json() : { held: {}, want: {}, wanted: null, synced: null };
-    state.rum ||= [];
   }
   return state;
 }

@@ -2,14 +2,15 @@
 // browser around it (caches, fetch, clients), and checks the page-open
 // records it keeps and sends to the beacon. tests/test_rum.py runs this.
 //
-//   node tests/sw_rum_check.mjs
+//   node tests/sw_rum_check.mjs [path/to/sw.js]
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import vm from "node:vm";
 
 const ROOT = "https://test-vm.exe.xyz/site/";
-const source = readFileSync(new URL("../site/sw.js", import.meta.url), "utf8");
+// Another worker can be checked by path: node tests/sw_rum_check.mjs <sw.js>
+const source = readFileSync(process.argv[2] || new URL("../site/sw.js", import.meta.url), "utf8");
 
 // --- an invented site, and a server that can be taken away -----------------
 const hash = (text) => createHash("sha256").update(text).digest("hex").slice(0, 16);
@@ -21,6 +22,7 @@ let site = build({ "": "<body>home</body>", "notes/idea/": "<body>an idea</body>
 let online = true;
 let loggedIn = true;
 const beacons = [];
+const fetched = []; // every site file fetched, by path
 
 async function fetchStub(input) {
   const url = new URL(typeof input === "string" ? input : input.url);
@@ -34,6 +36,7 @@ async function fetchStub(input) {
   }
   if (path === "version.txt") return new Response(site.version + "\n");
   if (path === "offline.json") return new Response(site.listing);
+  if (path in site.files) fetched.push(path);
   if (path in site.files) return new Response(site.files[path], { headers: { "Content-Type": "text/html" } });
   return new Response("missing", { status: 404 });
 }
@@ -60,40 +63,57 @@ const caches = {
   async match(url) { for (const c of stores.values()) { const r = await c.match(url); if (r) return r; } },
 };
 
-// --- the worker's global scope ----------------------------------------------
-const listeners = {};
-const self = {
-  location: new URL("sw.js", ROOT),
-  addEventListener: (type, fn) => (listeners[type] = fn),
-  skipWaiting: async () => {},
-  clients: { claim: async () => {}, matchAll: async () => [] },
+// --- Web Locks, shared by every worker, as the browser's are -----------------
+const held = new Map();
+const locks = {
+  request(name, task) {
+    const run = (held.get(name) || Promise.resolve()).then(() => task());
+    held.set(name, run.catch(() => {}));
+    return run;
+  },
 };
-const context = vm.createContext({
-  self, caches, fetch: fetchStub, crypto: globalThis.crypto, Response, Headers, Request, URL,
-  TextDecoder, TextEncoder, setTimeout, clearTimeout, console,
-});
-vm.runInContext(source, context);
 
-// Dispatches an event, and waits for everything it handed to waitUntil.
-async function dispatch(type, fields) {
-  const waits = [];
-  let answer;
-  const event = { ...fields, waitUntil: (p) => waits.push(p), respondWith: (p) => (answer = p) };
-  listeners[type](event);
-  const res = await answer;
-  for (let i = 0; i < waits.length; i++) await waits[i]; // waits may add waits
-  return res;
+// --- a worker: its own global scope, sharing caches, network and locks ------
+// `active`: whether a previous worker is already in charge, as in an update.
+function spawn({ active = false } = {}) {
+  const listeners = {};
+  const self = {
+    location: new URL("sw.js", ROOT),
+    registration: { active: active ? {} : null },
+    navigator: { locks },
+    addEventListener: (type, fn) => (listeners[type] = fn),
+    skipWaiting: async () => {},
+    clients: { claim: async () => {}, matchAll: async () => [] },
+  };
+  const context = vm.createContext({
+    self, caches, fetch: fetchStub, crypto: globalThis.crypto, Response, Headers, Request, URL,
+    TextDecoder, TextEncoder, setTimeout, clearTimeout, console,
+  });
+  vm.runInContext(source, context);
+
+  // Dispatches an event, and waits for everything it handed to waitUntil.
+  async function dispatch(type, fields) {
+    const waits = [];
+    let answer;
+    const event = { ...fields, waitUntil: (p) => waits.push(p), respondWith: (p) => (answer = p) };
+    listeners[type](event);
+    const res = await answer;
+    for (let i = 0; i < waits.length; i++) await waits[i]; // waits may add waits
+    return res;
+  }
+  const navigate = (path, client) => dispatch("fetch", { request: navigation(path), resultingClientId: client });
+  return { listeners, dispatch, navigate };
 }
-const open = (path, client) =>
-  dispatch("fetch", { request: new Request(ROOT + path), resultingClientId: client }).then((res) => res);
 // Request's mode cannot be set to "navigate" in Node; the worker only reads it.
 function navigation(path) {
   const req = new Request(ROOT + path);
   Object.defineProperty(req, "mode", { value: "navigate" });
   return req;
 }
-const navigate = (path, client) => dispatch("fetch", { request: navigation(path), resultingClientId: client });
 const all = () => beacons.flat();
+
+const first = spawn();
+const { listeners, dispatch, navigate } = first;
 
 // --- install saves the site, and records that sync --------------------------
 await dispatch("install", {});
@@ -182,5 +202,50 @@ for (const batch of beacons) assert.ok(encodeURIComponent(JSON.stringify(batch))
 let handled = false;
 listeners.fetch({ request: new Request(ROOT + "beacon?d=%5B%5D"), respondWith: () => (handled = true), waitUntil() {} });
 assert.equal(handled, false);
+
+// --- an update: the new worker takes over without fetching the site again ---
+// A build that changes every file (as a template change does), seen by the
+// old worker on a page open, while the browser installs a new sw.js.
+site = build(Object.fromEntries(Object.entries(site.files).map(([p, b]) => [p, b + " v2"])));
+fetched.length = 0;
+beacons.length = 0;
+const opening = navigate("", "client-old0-0000"); // the old worker starts its sync
+const second = spawn({ active: true });
+await second.dispatch("install", {});
+assert.deepEqual(fetched.filter((p) => p !== ""), [], "an update's install fetches no site file");
+await second.dispatch("activate", {});
+const reading = second.navigate("notes/idea/", "client-new0-0000"); // asks the new worker to sync too
+await Promise.all([opening, reading]);
+const counts = {};
+for (const p of fetched) counts[p] = (counts[p] || 0) + 1;
+for (const [p, n] of Object.entries(counts)) {
+  // A page the reader opened may also come straight from the server.
+  if (p !== "" && p !== "notes/idea/") assert.equal(n, 1, `${p} fetched ${n} times`);
+}
+assert.equal(counts["search/search_index.json"], 1, "the search index is fetched once");
+// The new worker's own records arrive.
+assert.ok(all().some((r) => r.k === "open" && r.c === "client-n"), "the new worker's open is sent");
+
+// --- records survive the other worker writing state.json --------------------
+beacons.length = 0;
+online = false;
+await second.navigate("", "client-keep-0000"); // a record waits, offline
+online = true;
+await first.dispatch("install", {}); // the old worker stores its state.json meanwhile...
+site = build({ ...site.files, "": "<body>home v3</body>" });
+await first.navigate("notes/idea/", "client-old1-0000"); // ...and again after a sync
+await second.navigate("", "client-send-0000");
+assert.ok(all().some((r) => r.c === "client-k"), "a waiting record is not lost to the other worker");
+
+// --- records the first version kept in state.json are still sent -----------
+beacons.length = 0;
+const stateCache = await caches.open("brain-state");
+const legacy = JSON.parse(new TextDecoder().decode(await (await stateCache.match(ROOT + "state.json")).arrayBuffer()));
+legacy.rum = [{ k: "open", t: 42, c: "legacy00", p: "", how: "saved" }];
+await stateCache.put(ROOT + "state.json", new Response(JSON.stringify(legacy)));
+const third = spawn({ active: true });
+await third.dispatch("install", {});
+await third.navigate("", "client-thrd-0000");
+assert.ok(all().some((r) => r.c === "legacy00"), "records from state.json are sent");
 
 console.log("sw.js RUM checks passed");
