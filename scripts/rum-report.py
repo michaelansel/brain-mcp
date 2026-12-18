@@ -18,6 +18,8 @@ Record kinds, as sw.js writes them:
   page  the same open, as the page measured it: time to first byte (ttfb),
         first paint (fcp), DOM ready (dcl), load, and whether it ran as the
         home-screen app (app); joined to its open by client id (c)
+  index the search index, asked for when search is first used on a page: how
+        it was served ("saved", "network", "saved-slow") and how long it took
   sync  one background download: how many files the build changed (todo) and
         in which top-level folders (where), the files and bytes saved
         (uncompressed), the search index's share (search), how long, and how
@@ -140,6 +142,12 @@ def report(recs: list[dict], out=sys.stdout) -> None:
     apps = collections.Counter("home-screen app" if r.get("app") else "browser tab" for r in pages)
     navs = collections.Counter(r.get("nav") for r in pages)
     say("\nOpened as:", dict(apps), " Navigation:", dict(navs))
+
+    indexes = [r for r in recs if r.get("k") == "index"]
+    if indexes:
+        say(f"\nSearch index requests: {len(indexes)} (made when search is first used on a page), served as",
+            dict(collections.Counter(r.get("how") for r in indexes)))
+        say("  worker, request to answer", spread([r.get("ms") for r in indexes]))
 
     if syncs:
         say("\nSyncs:")

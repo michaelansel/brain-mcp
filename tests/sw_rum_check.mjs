@@ -1,5 +1,6 @@
 // Runs site/sw.js against an invented site, in Node, with just enough of a
-// browser around it (caches, fetch, clients), and checks the page-open
+// browser around it (caches, fetch, clients, locks, a clock), and checks how
+// it serves pages and the search index, how it syncs, and the page-open
 // records it keeps and sends to the beacon. tests/test_rum.py runs this.
 //
 //   node tests/sw_rum_check.mjs [path/to/sw.js]
@@ -9,18 +10,25 @@ import { createHash } from "node:crypto";
 import vm from "node:vm";
 
 const ROOT = "https://test-vm.exe.xyz/site/";
+const SEARCH = "search/search_index.json";
+const HOUR = 60 * 60 * 1000;
 // Another worker can be checked by path: node tests/sw_rum_check.mjs <sw.js>
-const source = readFileSync(process.argv[2] || new URL("../site/sw.js", import.meta.url), "utf8");
+// INDEX_WAIT is shortened, so the slow-index case runs quickly.
+const source = readFileSync(process.argv[2] || new URL("../site/sw.js", import.meta.url), "utf8").replace(
+  /const INDEX_WAIT = \d+;/,
+  "const INDEX_WAIT = 1000;",
+);
 
-// --- an invented site, and a server that can be taken away -----------------
+// --- an invented site, and a server that can be taken away or slowed -------
 const hash = (text) => createHash("sha256").update(text).digest("hex").slice(0, 16);
 function build(files) {
   const listing = JSON.stringify({ files: Object.fromEntries(Object.entries(files).map(([p, b]) => [p, hash(b)])) });
   return { files, listing, version: hash(listing) };
 }
-let site = build({ "": "<body>home</body>", "notes/idea/": "<body>an idea</body>", "search/search_index.json": "x".repeat(5000) });
+let site = build({ "": "<body>home</body>", "notes/idea/": "<body>an idea</body>", [SEARCH]: "x".repeat(5000) });
 let online = true;
 let loggedIn = true;
+const gates = {}; // path -> promise the server waits on before answering it
 const beacons = [];
 const fetched = []; // every site file fetched, by path
 
@@ -30,15 +38,27 @@ async function fetchStub(input) {
   // What fetch gives for a redirect with redirect: "manual"; the worker reads only type.
   if (!loggedIn) return { type: "opaqueredirect", ok: false, status: 0 };
   const path = url.pathname.slice(new URL(ROOT).pathname.length);
+  if (gates[path]) await gates[path];
   if (path === "beacon") {
     beacons.push(JSON.parse(url.searchParams.get("d")));
     return new Response(null, { status: 204 });
   }
   if (path === "version.txt") return new Response(site.version + "\n");
   if (path === "offline.json") return new Response(site.listing);
-  if (path in site.files) fetched.push(path);
-  if (path in site.files) return new Response(site.files[path], { headers: { "Content-Type": "text/html" } });
+  if (path in site.files) {
+    fetched.push(path);
+    return new Response(site.files[path], { headers: { "Content-Type": "text/html" } });
+  }
   return new Response("missing", { status: 404 });
+}
+// A gate on a path, and the function that opens it.
+function gate(path) {
+  let open;
+  gates[path] = new Promise((r) => (open = r));
+  return () => {
+    delete gates[path];
+    open();
+  };
 }
 
 // --- caches, kept as bytes so every match is a fresh Response ---------------
@@ -62,6 +82,7 @@ const caches = {
   async delete(name) { return stores.delete(name); },
   async match(url) { for (const c of stores.values()) { const r = await c.match(url); if (r) return r; } },
 };
+const savedText = async (path) => (await (await caches.open("brain-content")).match(ROOT + path))?.text();
 
 // --- Web Locks, shared by every worker, as the browser's are -----------------
 const held = new Map();
@@ -73,21 +94,37 @@ const locks = {
   },
 };
 
+// --- a clock that can be moved on, for the daily index refresh --------------
+let later = 0;
+class Clock extends Date {
+  static now() { return Date.now() + later; }
+}
+
+// --- open pages, which the worker can message -------------------------------
+const pages = new Map(); // client id -> messages posted to it
+function page(id, path) {
+  pages.set(id, []);
+  return { id, url: ROOT + path, postMessage: (m) => pages.get(id).push(m) };
+}
+// As plain data: the messages are made in the worker's own realm.
+const told = (id) => JSON.parse(JSON.stringify(pages.get(id) || []));
+
 // --- a worker: its own global scope, sharing caches, network and locks ------
 // `active`: whether a previous worker is already in charge, as in an update.
 function spawn({ active = false } = {}) {
   const listeners = {};
+  const open = [];
   const self = {
     location: new URL("sw.js", ROOT),
     registration: { active: active ? {} : null },
     navigator: { locks },
-    addEventListener: (type, fn) => (listeners[type] = fn),
+    addEventListener: (type, fn) => (listeners[type] ||= []).push(fn),
     skipWaiting: async () => {},
-    clients: { claim: async () => {}, matchAll: async () => [] },
+    clients: { claim: async () => {}, matchAll: async () => open },
   };
   const context = vm.createContext({
     self, caches, fetch: fetchStub, crypto: globalThis.crypto, Response, Headers, Request, URL,
-    TextDecoder, TextEncoder, setTimeout, clearTimeout, console,
+    TextDecoder, TextEncoder, setTimeout, clearTimeout, console, Date: Clock,
   });
   vm.runInContext(source, context);
 
@@ -96,13 +133,22 @@ function spawn({ active = false } = {}) {
     const waits = [];
     let answer;
     const event = { ...fields, waitUntil: (p) => waits.push(p), respondWith: (p) => (answer = p) };
-    listeners[type](event);
+    for (const fn of listeners[type] || []) fn(event);
     const res = await answer;
     for (let i = 0; i < waits.length; i++) await waits[i]; // waits may add waits
     return res;
   }
-  const navigate = (path, client) => dispatch("fetch", { request: navigation(path), resultingClientId: client });
-  return { listeners, dispatch, navigate };
+  // A page open; the page stays open, to be told of updates, until the next.
+  const navigate = (path, client) => {
+    open.length = 0;
+    open.push(page(client, path));
+    return dispatch("fetch", { request: navigation(path), resultingClientId: client });
+  };
+  // What a page sends once it has loaded (overrides/main.html).
+  const hello = (client) => dispatch("message", { data: { brain: "hello" }, source: open.find((c) => c.id === client) });
+  // The search index, as the page asks for it when its search box is used.
+  const search = () => dispatch("fetch", { request: new Request(ROOT + SEARCH) });
+  return { listeners, dispatch, navigate, hello, search };
 }
 // Request's mode cannot be set to "navigate" in Node; the worker only reads it.
 function navigation(path) {
@@ -115,7 +161,7 @@ const all = () => beacons.flat();
 const first = spawn();
 const { listeners, dispatch, navigate } = first;
 
-// --- install saves the site, and records that sync --------------------------
+// --- install saves the site, search index included, and records that sync --
 await dispatch("install", {});
 await dispatch("activate", {});
 // The install's sync is reported when the next open reaches the server.
@@ -126,7 +172,7 @@ let sync = recs.find((r) => r.k === "sync");
 assert.ok(sync, "the install's sync is sent");
 assert.equal(sync.end, "done");
 assert.equal(sync.files, 3);
-assert.equal(sync.search, 5000);
+assert.equal(sync.search, 5000, "a new device gets the search index in its first sync");
 assert.ok(sync.bytes > 5000);
 let opened = recs.find((r) => r.k === "open");
 assert.equal(opened.how, "saved");
@@ -143,9 +189,9 @@ await dispatch("message", {
   data: { brain: "rum", page: { t: 1, nav: "navigate", app: true, ttfb: 12.4, fcp: 80.6, dcl: 90, load: 120, extra: "dropped" } },
   source: { id: "client-aaaa-1111", url: ROOT + "notes/idea/" },
 });
-const page = all().find((r) => r.k === "page");
+const timings = all().find((r) => r.k === "page");
 assert.deepEqual(
-  { c: page.c, p: page.p, app: page.app, ttfb: page.ttfb, fcp: page.fcp, extra: page.extra },
+  { c: timings.c, p: timings.p, app: timings.app, ttfb: timings.ttfb, fcp: timings.fcp, extra: timings.extra },
   { c: "client-a", p: "notes/idea/", app: true, ttfb: 12, fcp: 81, extra: undefined },
 );
 // Anything else posted to the worker is ignored.
@@ -153,40 +199,126 @@ beacons.length = 0;
 await dispatch("message", { data: { brain: "other" }, source: { id: "x", url: ROOT } });
 assert.equal(all().length, 0);
 
-// --- offline: the saved copy, and the record waits ---------------------------
+// --- a saved page does not wait for the server ------------------------------
+const answer = gate("version.txt");
+let shown = false;
+const slowOpen = navigate("", "client-fast-0000");
+const served = await Promise.race([
+  new Promise((r) => {
+    // respondWith's promise settles without version.txt having answered.
+    const event = { request: navigation(""), resultingClientId: "client-fast-0001", waitUntil() {}, respondWith: (p) => p.then(r) };
+    for (const fn of listeners.fetch) fn(event);
+  }),
+  // Well under BUDGET, the 0.8 s a page used to wait for version.txt.
+  new Promise((r) => setTimeout(r, 300, null)),
+]);
+assert.ok(served && served.status === 200, "a saved page is served before version.txt answers");
+answer();
+await slowOpen;
+// Once the check is in, and the server was there, the page shows no banner.
+await first.hello("client-fast-0000");
+assert.deepEqual(told("client-fast-0000"), []);
+
+// --- offline: the saved copy at once, a banner after, and the record waits ---
 online = false;
 res = await navigate("", "client-bbbb-2222");
 assert.equal(res.status, 200);
-assert.equal(all().length, 0, "nothing can be sent offline");
+assert.equal(await res.text(), "<body>home</body>", "served as saved, not rewritten");
+await first.hello("client-bbbb-2222");
+assert.deepEqual(told("client-bbbb-2222"), [{ brain: "saved", mark: "" }], "the page is told it is offline");
+assert.equal(all().filter((r) => r.k === "open").length, 0, "nothing can be sent offline");
 online = true;
 await navigate("notes/idea/", "client-cccc-3333");
-recs = all().filter((r) => r.k === "open");
+recs = all().filter((r) => r.k === "open" && r.c !== "client-f");
 assert.deepEqual(recs.map((r) => [r.c, r.how, r.fresh]), [
-  ["client-b", "saved-offline", "offline"],
+  ["client-b", "saved", "offline"],
   ["client-c", "saved", "current"],
 ]);
 
-// --- a lapsed login keeps the records for later -------------------------------
+// --- a lapsed login: the saved copy, the login banner, records kept ---------
 beacons.length = 0;
 loggedIn = false;
 await navigate("", "client-dddd-4444");
+await first.hello("client-dddd-4444");
+assert.deepEqual(told("client-dddd-4444"), [{ brain: "saved", mark: "login" }]);
 assert.equal(all().length, 0);
 loggedIn = true;
 
-// --- a new build: the changed files are fetched, and the sync says so --------
-site = build({ ...site.files, "notes/idea/": "<body>a better idea</body>", "search/search_index.json": "y".repeat(7000) });
-await navigate("notes/idea/", "client-eeee-5555");
+// --- a new build: the saved page at once, then the change, and an offer ----
+// The search index changed too, but the background sync leaves it for a day.
+site = build({ ...site.files, "notes/idea/": "<body>a better idea</body>", [SEARCH]: "y".repeat(7000) });
+fetched.length = 0;
+res = await navigate("notes/idea/", "client-eeee-5555");
+assert.equal(await res.text(), "<body>an idea</body>", "the saved page, at once");
+assert.deepEqual(told("client-eeee-5555"), [{ brain: "updated" }], "then it offers the new one");
+assert.equal(await savedText("notes/idea/"), "<body>a better idea</body>");
+assert.ok(!fetched.includes(SEARCH), "the index is not fetched by the sync within a day");
 recs = all();
-const login = recs.find((r) => r.c === "client-d");
-assert.equal(login.how, "saved-login");
+assert.equal(recs.find((r) => r.c === "client-d").how, "saved");
+assert.equal(recs.find((r) => r.c === "client-d").fresh, "login");
 const newer = recs.find((r) => r.c === "client-e");
 assert.equal(newer.fresh, "newer");
-assert.equal(newer.how, "network"); // the changed page, straight from the server
+assert.equal(newer.how, "saved");
 sync = recs.find((r) => r.k === "sync");
-assert.equal(sync.todo, 2);
-assert.deepEqual({ ...sync.where }, { notes: 1, search: 1 });
-assert.equal(sync.search, 7000);
+assert.equal(sync.todo, 1);
+assert.deepEqual({ ...sync.where }, { notes: 1 });
+assert.equal(sync.search, 0);
 assert.equal(sync.end, "done");
+// Opening a page again: the build is held, so nothing more to fetch.
+fetched.length = 0;
+await navigate("", "client-agin-0000");
+assert.deepEqual(fetched, []);
+
+// --- search fetches the changed index when it is used -----------------------
+beacons.length = 0;
+res = await first.search();
+assert.equal(await res.text(), "y".repeat(7000), "search gets the new index");
+assert.deepEqual(fetched, [SEARCH]);
+assert.equal(await savedText(SEARCH), "y".repeat(7000), "and keeps it");
+fetched.length = 0;
+res = await first.search();
+assert.equal(await res.text(), "y".repeat(7000));
+assert.deepEqual(fetched, [], "the next search uses the saved one");
+await navigate("", "client-srch-0000");
+const indexRecs = all().filter((r) => r.k === "index");
+assert.deepEqual(indexRecs.map((r) => r.how), ["network", "saved"]);
+
+// --- offline, or a slow server: search uses the saved index ---------------
+site = build({ ...site.files, [SEARCH]: "z".repeat(6000) });
+await navigate("", "client-srch-0001"); // learns of the new build
+fetched.length = 0;
+online = false;
+res = await first.search();
+assert.equal(await res.text(), "y".repeat(7000), "offline: the saved index");
+online = true;
+await navigate("", "client-srch-0002");
+const slowIndex = gate(SEARCH);
+const started = Date.now();
+const searching = first.search();
+const deadline = new Promise((r) => setTimeout(r, 2500, "too slow"));
+const settled = await Promise.race([
+  new Promise((r) => {
+    const event = { request: new Request(ROOT + SEARCH), waitUntil() {}, respondWith: (p) => p.then(r) };
+    for (const fn of listeners.fetch) fn(event);
+  }),
+  deadline,
+]);
+assert.notEqual(settled, "too slow", "a slow index does not hold search up for long");
+assert.equal(await settled.text(), "y".repeat(7000), "the saved index, for now");
+assert.ok(Date.now() - started < 2500);
+slowIndex();
+await searching;
+assert.equal(await savedText(SEARCH), "z".repeat(6000), "the new index is still saved when it comes");
+
+// --- the daily refresh: after a day the background sync fetches the index ---
+site = build({ ...site.files, [SEARCH]: "w".repeat(6500) });
+fetched.length = 0;
+await navigate("", "client-day0-0000");
+assert.ok(!fetched.includes(SEARCH), "not within a day of the last one");
+later += 25 * HOUR;
+await navigate("", "client-day1-0000");
+assert.deepEqual(fetched, [SEARCH], "a day on, the sync fetches it");
+assert.equal(await savedText(SEARCH), "w".repeat(6500));
 
 // --- many records go in several requests, each under the size limit ---------
 beacons.length = 0;
@@ -200,7 +332,9 @@ for (const batch of beacons) assert.ok(encodeURIComponent(JSON.stringify(batch))
 
 // --- the beacon itself never goes through the worker --------------------------
 let handled = false;
-listeners.fetch({ request: new Request(ROOT + "beacon?d=%5B%5D"), respondWith: () => (handled = true), waitUntil() {} });
+for (const fn of listeners.fetch) {
+  fn({ request: new Request(ROOT + "beacon?d=%5B%5D"), respondWith: () => (handled = true), waitUntil() {} });
+}
 assert.equal(handled, false);
 
 // --- an update: the new worker takes over without fetching the site again ---
@@ -218,11 +352,7 @@ const reading = second.navigate("notes/idea/", "client-new0-0000"); // asks the 
 await Promise.all([opening, reading]);
 const counts = {};
 for (const p of fetched) counts[p] = (counts[p] || 0) + 1;
-for (const [p, n] of Object.entries(counts)) {
-  // A page the reader opened may also come straight from the server.
-  if (p !== "" && p !== "notes/idea/") assert.equal(n, 1, `${p} fetched ${n} times`);
-}
-assert.equal(counts["search/search_index.json"], 1, "the search index is fetched once");
+for (const [p, n] of Object.entries(counts)) assert.equal(n, 1, `${p} fetched ${n} times`);
 // The new worker's own records arrive.
 assert.ok(all().some((r) => r.k === "open" && r.c === "client-n"), "the new worker's open is sent");
 
@@ -248,4 +378,4 @@ await third.dispatch("install", {});
 await third.navigate("", "client-thrd-0000");
 assert.ok(all().some((r) => r.c === "legacy00"), "records from state.json are sent");
 
-console.log("sw.js RUM checks passed");
+console.log("sw.js checks passed");

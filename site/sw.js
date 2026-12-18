@@ -1,17 +1,22 @@
-// Service worker for the brain site: every page readable offline, and a page
-// that is already saved and still current opens without asking the server for
-// it. scripts/offline.py copies this into each release unchanged, so the
-// browser reinstalls the worker only when its code changes; a new build of
-// the notes is the worker's own job.
+// Service worker for the brain site: every page readable offline, and every
+// page already saved opens at once, without waiting for the server.
+// scripts/offline.py copies this into each release unchanged, so the browser
+// reinstalls the worker only when its code changes; a new build of the notes
+// is the worker's own job.
 //
 // Each build publishes offline.json, every file with a hash of its content,
-// and version.txt, a hash of offline.json. Opening a page asks for version.txt
-// and nothing else: if it names the build already saved, every file is
-// served from the saved copy. If it names a newer one, the worker fetches the
-// new offline.json, serves each file whose hash is unchanged from the saved
-// copy and each changed one from the server, and saves the changed files in
-// the background, pages first and the search index last. Each file is used
-// as soon as it is saved, and a sync cut short resumes where it stopped.
+// and version.txt, a hash of offline.json. A saved file is served straight
+// from the saved copy. Opening a page also asks for version.txt, without
+// waiting on it: if it names a newer build, the worker fetches the new
+// offline.json and saves the changed files in the background, pages first,
+// and a page on screen that changed offers to reload. Each file is used as
+// soon as it is saved, and a sync cut short resumes where it stopped. A file
+// not saved yet comes from the server.
+//
+// The search index is nearly all of what a new build costs a phone (it is one
+// file, and every edit changes it), so it is handled apart: the background
+// sync refreshes it at most once a day, and the page asks for it only when
+// its search box is used, when a newer one is fetched then (searchIndex()).
 //
 // The brain's own HTML pages are served sandboxed, as nginx serves them (see
 // $site_sandbox in gateway/deploy/nginx.conf): this worker adds the same
@@ -26,10 +31,15 @@
 // which nginx writes to a log on the server. No note's text is in them.
 const CONTENT = "brain-content"; // the saved files, kept across builds
 const STATE = "brain-state"; // what the saved files are: see load()
-const BUDGET = 800; // ms to wait for version.txt before using the saved copy
+const BUDGET = 800; // ms a file not saved waits for version.txt before going without
 const TIMEOUT = 5000; // ms to wait for a changed file before using the saved one
 const PARALLEL = 6;
 const SEARCH = "search/search_index.json";
+const DAY = 24 * 60 * 60 * 1000; // how often the background sync refreshes the search index
+// ms search waits for a changed index before using the saved one. Long: a
+// search that misses the note just written is worse than a few seconds of
+// "Initializing search", once per build, and the index is several MB.
+const INDEX_WAIT = 8000;
 const BEACON = "beacon"; // nginx logs what is sent here: see gateway/deploy/nginx.conf
 const RUM_KEEP = 300; // records kept while they cannot be sent; the oldest go first
 const RUM_URL = 3000; // most characters of records in one beacon request
@@ -42,7 +52,8 @@ const at = (path) => new URL(path, root).href;
 //   held:   path -> hash of the saved copy of that file
 //   want:   path -> hash in the newest build seen (its offline.json)
 //   wanted: hash of that offline.json, which is what version.txt names
-//   synced: the build held completely, if any
+//   synced: the build held completely, search index aside
+//   index:  hash of the newest build's search index; indexAt: when it was last saved
 let state = null;
 // Records not yet sent to the beacon (see note()), kept in STATE beside
 // state.json rather than in it: a previous worker still running during an
@@ -52,6 +63,7 @@ let latest = null; // the newest navigation's check(), for the requests it cause
 let syncing = null;
 let flushing = null;
 const served = new Map(); // client id -> hash of the page it was given
+const marks = new Map(); // client id -> promise of its banner: see serve() and "hello"
 
 // A device with no worker yet saves the site before this one takes over. An
 // update takes over at once and keeps the copy the previous worker saved: the
@@ -117,13 +129,14 @@ function sandbox(href, res) {
 async function respond(event) {
   const start = Date.now();
   const [res, how, pending] = await serve(event);
-  if (event.request.mode === "navigate") {
+  const index = pathOf(event.request.url) === SEARCH;
+  if (event.request.mode === "navigate" || index) {
     const ms = Date.now() - start;
     const record = async () => {
       // What the server's answer turned out to be, even if it came too late.
       await Promise.race([pending.result, new Promise((r) => setTimeout(r, 10000))]);
       await note({
-        k: "open",
+        k: index ? "index" : "open",
         t: start,
         c: short(event.resultingClientId),
         p: pathOf(event.request.url),
@@ -139,17 +152,23 @@ async function respond(event) {
   return res;
 }
 
-// The response, and how it was chosen: "saved" (the saved copy, current),
-// "network", or for an answer that did not come in time "saved-offline",
-// "saved-slow", "saved-login", "network-offline" and so on.
+// The response, and how it was chosen: "saved" (the saved copy), "network",
+// or for a file not saved yet and no answer in time "network-offline" and so on.
+//
+// A saved file is served at once, without waiting to hear whether the server
+// has a newer build: that wait was most of the time a saved page took to
+// show. The check still runs, and if the page on screen turns out to have
+// changed, the sync saves the new one and the page offers to reload (tell()).
+// If the server cannot be reached or the login has lapsed, the page is told
+// so when it says hello, and shows the banner it used to be served with.
 async function serve(event) {
   const request = event.request;
   const navigate = request.mode === "navigate";
   // One check per page opened. The page's own requests follow right behind it
   // and use that answer, so a page open costs one request, not one per file.
-  // It gets BUDGET ms to hear from the server, counted from the page open, not
-  // per request; once version.txt has answered, it is worth waiting for the
-  // rest (a newer build's offline.json), since the server is plainly there.
+  // A file not saved yet waits up to BUDGET ms for it, counted from the page
+  // open, not per request; once version.txt has answered, it is worth waiting
+  // for the rest (a newer build's offline.json), since the server is plainly there.
   if (navigate || !latest) {
     const pending = { began: Date.now(), deadline: Date.now() + BUDGET, answered: false };
     pending.result = check(pending)
@@ -159,27 +178,34 @@ async function serve(event) {
     event.waitUntil(
       pending.result
         .then(async (fresh) => {
-          if (fresh === "newer") await sync().catch(() => {});
+          if (fresh === "newer" || (fresh === "current" && indexDue(await load()))) {
+            await sync().catch(() => {});
+          }
           if (fresh === "current" || fresh === "newer") await flush();
         })
         .catch(() => {}),
     );
   }
   const pending = latest;
-  const late = new Promise((r) => setTimeout(r, Math.max(0, pending.deadline - Date.now())));
-  const fresh = await Promise.race([pending.result, late.then(() => (pending.answered ? pending.result : "slow"))]);
   const path = pathOf(request.url);
   const st = await load();
 
-  if (fresh === "current" || fresh === "newer") {
-    const hit = st.held[path] && st.held[path] === st.want[path] && (await saved(request));
-    // The previous search index is fine until the sync gets to the new one.
-    const stale = !hit && path === SEARCH && (await saved(request));
-    const res = hit || stale;
+  if (path === SEARCH) return searchIndex(event, pending);
+
+  if (st.held[path]) {
+    const res = await saved(request);
     if (res) {
-      if (navigate) served.set(event.resultingClientId, st.held[path]);
+      if (navigate) {
+        served.set(event.resultingClientId, st.held[path]);
+        banner(event.resultingClientId, pending);
+      }
       return [res, "saved", pending];
     }
+  }
+
+  const late = new Promise((r) => setTimeout(r, Math.max(0, pending.deadline - Date.now())));
+  const fresh = await Promise.race([pending.result, late.then(() => (pending.answered ? pending.result : "slow"))]);
+  if (fresh === "current" || fresh === "newer") {
     const net = await networkFirst(request, fresh === "newer" ? "" : null);
     if (navigate && net.ok) served.set(event.resultingClientId, st.want[path]);
     if (net.ok && !net.redirected && net.type === "basic" && path in st.want) {
@@ -188,14 +214,55 @@ async function serve(event) {
     return [net, "network", pending];
   }
 
-  // Offline, a lapsed login, or a slow answer: the saved copy, saying so.
+  // Offline, a lapsed login, or a slow answer, for a file not saved: the
+  // server's answer if it comes, else the saved 404 page, saying why.
   const mark = fresh === "login" ? "login" : "";
-  const hit = await saved(request, mark);
-  if (hit) {
-    if (navigate) served.set(event.resultingClientId, st.held[path]);
-    return [hit, `saved-${fresh}`, pending];
-  }
   return [await networkFirst(request, mark), `network-${fresh}`, pending];
+}
+
+// Remembers what a page served from the saved copy should say about it once
+// the check is in: nothing, "" (the server could not be reached) or "login".
+function banner(client, pending) {
+  if (!client) return;
+  marks.set(
+    client,
+    pending.result.then((fresh) => (fresh === "login" ? "login" : fresh === "offline" ? "" : null)),
+  );
+  // Pages that never say hello (the brain's own HTML pages) leave theirs behind.
+  for (const old of marks.keys()) {
+    if (marks.size <= 50) break;
+    marks.delete(old);
+  }
+}
+
+// The search index, which a page asks for only when its search box is first
+// used (overrides/main.html). The saved one, if the newest build's is the
+// same; if not, the server's, saved for next time, unless it takes longer
+// than INDEX_WAIT, when the saved one does for now and the new one is still
+// saved when it comes.
+async function searchIndex(event, pending) {
+  const st = await load();
+  const copy = await saved(event.request);
+  const fresh = await Promise.race([pending.result, new Promise((r) => setTimeout(r, BUDGET, "slow"))]);
+  const changed = st.index && st.held[SEARCH] !== st.index;
+  if (copy && (!changed || (fresh !== "current" && fresh !== "newer"))) return [copy, "saved", pending];
+  let saving = null;
+  const network = fetch(at(SEARCH), { cache: "no-cache", redirect: "error" }).then((res) => {
+    if (res.ok) saving = keep(SEARCH, res.clone());
+    return res;
+  });
+  event.waitUntil(network.then(() => saving).catch(() => {}));
+  if (!copy) return [await network, "network", pending];
+  const res = await Promise.race([network.catch(() => null), new Promise((r) => setTimeout(r, INDEX_WAIT, null))]);
+  if (res && res.ok) return [res, "network", pending];
+  return [copy, "saved-slow", pending];
+}
+
+// Whether the background sync should fetch the search index: the newest
+// build's differs from the saved one, and the saved one is a day old. Search
+// fetches it sooner, when it is used (searchIndex()).
+function indexDue(st) {
+  return Boolean(st.index) && st.held[SEARCH] !== st.index && Date.now() - (st.indexAt || 0) >= DAY;
 }
 
 // "current" if the saved copy is the server's build, "newer" if the server has
@@ -226,6 +293,7 @@ async function check(pending = {}) {
     const body = await listing.arrayBuffer();
     st.want = JSON.parse(new TextDecoder().decode(body)).files;
     st.wanted = await hash(body); // as offline.py writes version.txt
+    st.index = st.want[SEARCH];
     await store();
   }
   return "newer";
@@ -270,7 +338,7 @@ async function syncTo(target) {
   const st = await load();
   const order = (p) => (p === SEARCH ? 2 : p === "" || p.endsWith("/") ? 0 : 1);
   const paths = Object.keys(st.want)
-    .filter((p) => st.held[p] !== st.want[p])
+    .filter((p) => (p === SEARCH ? indexDue(st) : st.held[p] !== st.want[p]))
     .sort((a, b) => order(a) - order(b));
   const cache = await caches.open(CONTENT);
   const done = { t: Date.now(), files: 0, bytes: 0, search: 0 };
@@ -322,7 +390,7 @@ async function syncTo(target) {
       delete st.held[path];
     }
   }
-  if (Object.keys(st.want).every((p) => st.held[p] === st.want[p])) st.synced = target;
+  if (Object.keys(st.want).every((p) => p === SEARCH || st.held[p] === st.want[p])) st.synced = target;
   await store();
   await tell();
   if (paths.length) await report("done");
@@ -340,9 +408,23 @@ async function keep(path, res) {
 async function put(cache, path, res) {
   const body = await res.arrayBuffer();
   await cache.put(at(path), new Response(body, { status: res.status, headers: res.headers }));
-  (await load()).held[path] = await hash(body);
+  const st = await load();
+  st.held[path] = await hash(body);
+  if (path === SEARCH) st.indexAt = Date.now();
   return body.byteLength;
 }
+
+// A page served from the saved copy says hello once it has loaded, and is told
+// whether to show a banner: the server could not be reached, or the login lapsed.
+self.addEventListener("message", (event) => {
+  if (event.data?.brain !== "hello" || !event.source) return;
+  const mark = marks.get(event.source.id);
+  if (!mark) return;
+  marks.delete(event.source.id);
+  event.waitUntil(
+    mark.then((m) => m !== null && event.source.postMessage({ brain: "saved", mark: m })).catch(() => {}),
+  );
+});
 
 // The page's own measurements (overrides/main.html), sent once it has loaded:
 // they join the "open" record of the same page by `c`, its client id.

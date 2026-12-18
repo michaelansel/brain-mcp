@@ -9,6 +9,44 @@
   <meta name="apple-mobile-web-app-capable" content="yes">
   {#- iOS takes its home-screen icon from this, not the manifest. -#}
   <link rel="apple-touch-icon" href="{{ base_url }}/icons/icon-180.png">
+  {#- Loads the search index only when search is used. Material fetches it on
+      every page open, and it is the biggest file on the site (several MB):
+      parsing it on every open slowed pages, and sw.js fetching a new one for
+      every build was most of what the site cost a phone. So the request is
+      held back until the search box gets focus (tapping the search icon, or
+      the keyboard shortcut, focuses it), and sw.js then decides whether the
+      saved index will do. In head, so it is in place before Material's
+      bundle at the end of the page makes the request. -#}
+  <script id="brain-search-gate">
+    (() => {
+      const INDEX = "/search/search_index.json";
+      const open = XMLHttpRequest.prototype.open;
+      const send = XMLHttpRequest.prototype.send;
+      const held = [];
+      let wanted = false;
+      XMLHttpRequest.prototype.open = function (method, url, ...rest) {
+        try {
+          this.brainIndex = new URL(String(url), location.href).pathname.endsWith(INDEX);
+        } catch {
+          this.brainIndex = false;
+        }
+        return open.call(this, method, url, ...rest);
+      };
+      XMLHttpRequest.prototype.send = function (...args) {
+        if (this.brainIndex && !wanted) {
+          held.push(() => send.apply(this, args));
+          return;
+        }
+        return send.apply(this, args);
+      };
+      const want = (event) => {
+        if (wanted || !event.target?.matches?.('[data-md-component="search-query"]')) return;
+        wanted = true;
+        for (const go of held.splice(0)) go();
+      };
+      document.addEventListener("focusin", want, true);
+    })();
+  </script>
   {#- Keeps your place in the home-screen app. iOS throws a home-screen web app
       out of memory while it sits in the background, and the next launch opens
       start_url, the landing page, whatever was on screen before. So each page
@@ -94,6 +132,14 @@
     // Saves the site for offline reading; see sw.js.
     if ("serviceWorker" in navigator) {
       navigator.serviceWorker.register("{{ base_url }}/sw.js");
+      // sw.js serves a saved page at once, then says whether the server could
+      // be reached: the banner extra.css shows for a saved copy, or the login.
+      navigator.serviceWorker.addEventListener("message", (event) => {
+        if (event.data?.brain === "saved" && typeof event.data.mark === "string") {
+          document.body.setAttribute("data-brain-saved", event.data.mark);
+        }
+      });
+      navigator.serviceWorker.controller?.postMessage({ brain: "hello" });
       // sw.js says so when it has saved a newer copy of the page on screen.
       navigator.serviceWorker.addEventListener("message", (event) => {
         if (event.data?.brain !== "updated" || document.querySelector(".brain-updated")) return;

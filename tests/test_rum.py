@@ -34,6 +34,14 @@ def test_the_worker_records_page_opens_and_sends_them():
     assert result.returncode == 0, result.stderr + result.stdout
 
 
+@pytest.mark.skipif(not shutil.which("node"), reason="node is not installed")
+def test_the_page_asks_for_the_search_index_only_when_search_is_used():
+    result = subprocess.run(
+        ["node", str(REPO / "tests" / "search_gate_check.mjs")], capture_output=True, text=True, timeout=60
+    )
+    assert result.returncode == 0, result.stderr + result.stdout
+
+
 def test_records_are_read_once_each_with_their_device():
     opened = {"k": "open", "t": 1_700_000_000_000, "c": "abcd1234", "p": "notes/idea/", "how": "saved"}
     lines = [
@@ -59,6 +67,8 @@ def test_the_report_sums_opens_timings_and_syncs():
             {"k": "open", "t": t + 1, "c": "bbbb", "p": "notes/idea/", "how": "saved-slow", "fresh": "newer", "vms": 2400, "ms": 820, "st": 200},
             {"k": "page", "t": t + 1, "c": "bbbb", "p": "notes/idea/", "app": True, "nav": "navigate", "ttfb": 830, "fcp": 900, "load": 1000},
             {"k": "sync", "t": t + 2, "todo": 4, "where": {"notes": 3, "search": 1}, "files": 4, "bytes": 6_600_000, "search": 6_500_000, "ms": 9000, "end": "done"},
+            {"k": "index", "t": t + 2, "how": "network", "fresh": "current", "ms": 1800, "st": 200},
+            {"k": "index", "t": t + 4, "how": "saved", "fresh": "current", "ms": 40, "st": 200},
             {"k": "sync", "t": t + 3, "todo": 4, "files": 1, "bytes": 30_000, "search": 0, "ms": 500, "end": "failed", "err": "notes/idea/: 502"},
         ])
     ]
@@ -71,6 +81,7 @@ def test_the_report_sums_opens_timings_and_syncs():
     assert "home-screen app" in text
     assert "downloaded 6.6 MB uncompressed in 5 files, of which search index 6.5 MB" in text
     assert "error x1: notes/idea/: 502" in text
+    assert re.search(r"Search index requests: 2 .*'network': 1", text)
     assert "by folder: {'notes': 3, 'search': 1}" in text
     # First paint, split by how the page was served.
     assert re.search(r"saved-slow\s+median\s+900", text)

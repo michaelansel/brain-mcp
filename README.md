@@ -150,34 +150,34 @@ BRAIN_MCP_POST_COMMIT_CMD=/path/to/brain-mcp/scripts/build-site.sh
   good site in place, logs a warning (`journalctl -u brain-mcp`), and tells
   nobody — the stale commit on the landing page is the signal.
 - **Readable offline, and quick online.** A service worker (`site/sw.js`)
-  saves every page, search index included, from the `offline.json` list
-  `scripts/offline.py` writes into each build: every file with a hash of its
-  content. Opening a page asks the server one thing, `version.txt` (a hash of
-  `offline.json`); if that names the build already saved, the page and
-  everything it loads come from the saved copy. If it names a newer build,
-  the worker fetches the new `offline.json`, keeps using every saved file
-  whose hash is unchanged, fetches a changed one the page needs, and saves
-  the rest in the background — pages first, the search index last, each
-  usable as soon as it is saved, so search runs on the previous index until
-  then. Only one worker syncs at a time (a Web Lock), and a new version of
-  `sw.js` takes over at once without syncing in its install: the worker it
-  replaces is usually already syncing the same build, so the site was fetched
-  twice. A device with no worker yet still saves the site before it takes
-  over. A page whose saved copy changes while it is open offers to reload. If
-  `version.txt` doesn't answer within 0.8 s, or the login has lapsed, the
-  saved copy is shown with a banner saying so (and, for the login, a link
-  that goes to the server). A redirect stops a save rather
-  than saving the login page. On an iPhone, add it to the home screen
-  (`manifest.webmanifest` makes it a standalone app, whose storage Safari does
-  not evict after 7 days of disuse); re-add it once if it was added before this.
-- **The home-screen app keeps your place.** iOS ends a backgrounded
-  home-screen app to free memory, and the next launch opens `start_url`, the
-  landing page. Each page records its path and scroll position in
-  `localStorage` when shown and when the app goes to the background; a launch
-  that lands on the landing page (told apart from tapping through to it by an
-  empty `sessionStorage`) goes back to that page instead. Only in standalone
-  mode: a browser tab neither saves its place nor is redirected. The script
-  is in `site/overrides/main.html`.
+  saves every page from the `offline.json` list `scripts/offline.py` writes
+  into each build: every file with a hash of its content. A page already
+  saved opens straight from the saved copy, without waiting for the server
+  (waiting for it used to take most of a page open's time). Each page open
+  also asks the server one thing, `version.txt` (a hash of `offline.json`),
+  in the background. If that names a newer build, the worker fetches the new
+  `offline.json` and saves the changed files in the background, pages first,
+  each usable as soon as it is saved; a page on screen whose saved copy
+  changes offers to reload. A file not saved yet comes from the server. If
+  the server can't be reached, or the login has lapsed, the page says so once
+  the check is in, with a banner (and, for the login, a link that goes to the
+  server). A redirect stops a save rather than saving the login page. Only
+  one worker syncs at a time (a Web Lock), and a new version of `sw.js` takes
+  over at once without syncing in its install: the worker it replaces is
+  usually already syncing the same build, so the site was fetched twice. A
+  device with no worker yet still saves the whole site before it takes over.
+  On an iPhone, add it to the home screen (`manifest.webmanifest` makes it a
+  standalone app, whose storage Safari does not evict after 7 days of
+  disuse); re-add it once if it was added before this.
+- **The search index loads when search is used.** It is one file of several
+  MB, and every edit changes it, so it was nearly all of what a new build
+  cost a phone, and parsing it slowed every page open. Material asks for it as
+  each page loads; a script in `site/overrides/main.html` holds that request
+  until the search box gets focus. The worker then answers with the saved
+  index if the newest build's is the same, and otherwise fetches the new one
+  (waiting up to 8 s for it, then using the saved one while it finishes) and
+  keeps it. The background sync refreshes the index at most once a day, so
+  search offline is at most a day behind.
 - **If the saved copy gets stuck:** the "Reset saved copy" link at the foot of
   every page (`/site/reset/`, which the worker never handles) deletes it and
   starts over. To clear it on every device without touching them, rebuild with
@@ -186,12 +186,13 @@ BRAIN_MCP_POST_COMMIT_CMD=/path/to/brain-mcp/scripts/build-site.sh
   unregisters itself on each device's next online open. The next ordinary
   build turns offline back on. Failing both, delete the home-screen icon.
 - **Measuring what reading it is like.** The service worker keeps a record of
-  each page open: how the page was served (`saved`, `network`, or for an
-  answer that did not come in time `saved-offline`, `saved-slow`,
-  `saved-login`), what the `version.txt` check found and how long it took, and
-  how long the worker took to answer. The page adds its own timings (first
-  byte, first paint, load) and whether it ran as the home-screen app. Each
-  background sync records how many files the build changed and in which
+  each page open: how the page was served (`saved`, `network`, or for a file
+  not saved and no answer in time `network-offline` and the like), what the
+  `version.txt` check found (`current`, `newer`, `offline`, `login`) and how
+  long it took, and how long the worker took to answer. The page adds its own
+  timings (first byte, first paint, load) and whether it ran as the
+  home-screen app. Each search index request records whether the saved or a
+  new index was used, and how long it took. Each background sync records how many files the build changed and in which
   top-level folders, the bytes saved, how long it took, and how it ended.
   Records hold paths and timings, never a note's text. They wait in the
   worker's storage, offline included (the newest 300), and go to
@@ -207,8 +208,8 @@ BRAIN_MCP_POST_COMMIT_CMD=/path/to/brain-mcp/scripts/build-site.sh
   not. There is no navigation sidebar (on a phone, the ☰ drawer): Material
   renders the whole of it into every page, so adding a note changed every page
   a phone had saved — ~5 MB to sync. Now an added note changes about a dozen
-  files, ~0.6 MB, nearly all of it the search index, which Material rewrites on
-  every edit and every page load fetches online anyway.
+  files. The search index, which Material rewrites on every edit, is synced
+  apart (see above).
 - **HTML pages are published, sandboxed.** An `.html` file anywhere in the
   brain is published as written, beside the notes, and listed like one (by its
   `<title>`). nginx serves each with `Content-Security-Policy: sandbox …`
