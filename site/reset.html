@@ -12,20 +12,30 @@
     </style>
   </head>
   <body>
-    <p id="status">Clearing the saved copy…</p>
+    <!-- Reaching this page is also the way back in when the login has lapsed
+         and every saved page says it cannot reach the server: the server's
+         login sends you here once you are signed in. So it asks before
+         clearing anything, rather than costing a full download of the site. -->
+    <p id="status">The saved copy is what the site shows offline, and opens pages quickly.</p>
+    <p><a id="back" href="../">Back to the site</a> (keeps the saved copy; you are signed in now)</p>
+    <p><button id="clear" type="button">Clear the saved copy</button> (if it seems stuck; it downloads again)</p>
     <script>
-      (async () => {
-        const regs = navigator.serviceWorker ? await navigator.serviceWorker.getRegistrations() : [];
-        await Promise.all(regs.map((r) => r.unregister()));
-        if (self.caches) {
-          for (const name of await caches.keys()) {
-            if (name.startsWith("brain-")) await caches.delete(name);
+      document.getElementById("clear").addEventListener("click", async () => {
+        const status = document.getElementById("status");
+        status.textContent = "Clearing the saved copy…";
+        try {
+          const regs = navigator.serviceWorker ? await navigator.serviceWorker.getRegistrations() : [];
+          await Promise.all(regs.map((r) => r.unregister()));
+          if (self.caches) {
+            for (const name of await caches.keys()) {
+              if (name.startsWith("brain-")) await caches.delete(name);
+            }
           }
+          status.textContent = "Cleared. Reloading…";
+          location.replace("../");
+        } catch (e) {
+          status.textContent = `Could not clear it: ${e}`;
         }
-        document.getElementById("status").textContent = "Cleared. Reloading…";
-        location.replace("../");
-      })().catch((e) => {
-        document.getElementById("status").textContent = `Could not clear it: ${e}`;
       });
     </script>
   </body>

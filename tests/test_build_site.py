@@ -494,3 +494,13 @@ def test_the_worker_sandboxes_pages_exactly_as_nginx_does():
     assert served == offline
     assert "allow-scripts" in served
     assert "allow-same-origin" not in served  # would undo the sandbox
+
+
+def test_the_reset_page_clears_nothing_until_asked():
+    # Reaching it is also the way back in after a lapsed login (the server's
+    # login sends you there), which should not cost a full download.
+    page = (SCRIPT.parent.parent / "site" / "reset.html").read_text()
+    script = page[page.index("<script>") : page.index("</script>")]
+    assert 'getElementById("clear").addEventListener("click"' in script
+    assert script.index("addEventListener") < script.index("unregister")
+    assert 'href="../"' in page  # back to the site, keeping the copy

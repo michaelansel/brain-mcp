@@ -278,7 +278,10 @@ async function check(pending = {}) {
   }
   pending.answered = true;
   pending.vms = Date.now() - pending.began;
-  if (res.type === "opaqueredirect") return "login";
+  // A lapsed login: exe.dev sends a page open to its login page, but answers
+  // a fetch like this one with a bare 401. Either way, the login, not the
+  // network, is what is missing.
+  if (res.type === "opaqueredirect" || res.status === 401) return "login";
   if (!res.ok) return "offline";
   const version = (await res.text()).trim();
   const st = await load();

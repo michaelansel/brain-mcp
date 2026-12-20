@@ -28,6 +28,10 @@ function build(files) {
 let site = build({ "": "<body>home</body>", "notes/idea/": "<body>an idea</body>", [SEARCH]: "x".repeat(5000) });
 let online = true;
 let loggedIn = true;
+// How a lapsed login is answered: exe.dev gives a fetch a bare 401 (and only
+// a page open its 307 to the login page); "redirect" is the 307, as fetch
+// with redirect: "manual" sees it.
+let lapsed = "401";
 const gates = {}; // path -> promise the server waits on before answering it
 const beacons = [];
 const fetched = []; // every site file fetched, by path
@@ -36,7 +40,8 @@ async function fetchStub(input) {
   const url = new URL(typeof input === "string" ? input : input.url);
   if (!online) throw new TypeError("offline");
   // What fetch gives for a redirect with redirect: "manual"; the worker reads only type.
-  if (!loggedIn) return { type: "opaqueredirect", ok: false, status: 0 };
+  if (!loggedIn && lapsed === "redirect") return { type: "opaqueredirect", ok: false, status: 0 };
+  if (!loggedIn) return new Response("invalid or missing authentication", { status: 401 });
   const path = url.pathname.slice(new URL(ROOT).pathname.length);
   if (gates[path]) await gates[path];
   if (path === "beacon") {
@@ -240,8 +245,13 @@ beacons.length = 0;
 loggedIn = false;
 await navigate("", "client-dddd-4444");
 await first.hello("client-dddd-4444");
-assert.deepEqual(told("client-dddd-4444"), [{ brain: "saved", mark: "login" }]);
+assert.deepEqual(told("client-dddd-4444"), [{ brain: "saved", mark: "login" }], "exe.dev's 401 means the login");
 assert.equal(all().length, 0);
+lapsed = "redirect";
+await navigate("", "client-dddd-4445");
+await first.hello("client-dddd-4445");
+assert.deepEqual(told("client-dddd-4445"), [{ brain: "saved", mark: "login" }], "so does a redirect");
+lapsed = "401";
 loggedIn = true;
 
 // --- a new build: the saved page at once, then the change, and an offer ----

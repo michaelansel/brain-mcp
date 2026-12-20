@@ -179,8 +179,13 @@ BRAIN_MCP_POST_COMMIT_CMD=/path/to/brain-mcp/scripts/build-site.sh
   keeps it. The background sync refreshes the index at most once a day, so
   search offline is at most a day behind.
 - **If the saved copy gets stuck:** the "Reset saved copy" link at the foot of
-  every page (`/site/reset/`, which the worker never handles) deletes it and
-  starts over. To clear it on every device without touching them, rebuild with
+  every page (`/site/reset/`, which the worker never handles) offers to delete
+  it and start over. The same link is the way back in if every page says it
+  can't reach the server because the login lapsed and the worker didn't
+  recognise it: the page loads from the server, through its login, and "Back
+  to the site" keeps the saved copy. (exe.dev answers a fetch from a lapsed
+  login with a bare 401, not the redirect a page open gets; the worker now
+  counts both as a lapsed login.) To clear it on every device without touching them, rebuild with
   `BRAIN_SITE_OFFLINE=0 BRAIN_ROOT=~/brain scripts/build-site.sh`: browsers
   always fetch `sw.js` from the server, and that one deletes the copy and
   unregisters itself on each device's next online open. The next ordinary
