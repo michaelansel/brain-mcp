@@ -13,11 +13,26 @@ theme:
     - navigation.tabs # top-level folders as tabs (shown on phones by extra.css)
     - navigation.indexes # a folder's index.md is the folder's own page
     - navigation.path # breadcrumbs above each page
+  # The header's switch goes system, dark, light. The system entry is what keeps
+  # following the device: with only the light and dark ones, Material looked at
+  # the device once, on the first visit, and saved that for good. What it saves
+  # is the position in this list, so the order matters: devices from before the
+  # switch have 0 (was light, now system) or 1 (dark, still dark).
   palette:
-    - media: "(prefers-color-scheme: light)"
-      scheme: default
+    - media: "(prefers-color-scheme)"
+      toggle:
+        icon: material/brightness-auto
+        name: Following the device; switch to dark
     - media: "(prefers-color-scheme: dark)"
       scheme: slate
+      toggle:
+        icon: material/weather-night
+        name: Dark; switch to light
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      toggle:
+        icon: material/weather-sunny
+        name: Light; switch to following the device
 # The brain's lists are written for CommonMark: a list may start right under a
 # paragraph, and nested items are indented 2 spaces (or 3, or 4). brain_lists
 # (site/brain_lists.py) rewrites them into the shape Python-Markdown expects;

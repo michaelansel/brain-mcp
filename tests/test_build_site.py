@@ -504,3 +504,15 @@ def test_the_reset_page_clears_nothing_until_asked():
     assert 'getElementById("clear").addEventListener("click"' in script
     assert script.index("addEventListener") < script.index("unregister")
     assert 'href="../"' in page  # back to the site, keeping the copy
+
+
+def test_the_colour_scheme_follows_the_device_and_keeps_old_choices():
+    # Material saves the position in this list. Without the "(prefers-color-scheme)"
+    # entry it looks at the device once and never again; and devices from before
+    # that entry have saved 0 (light, now the device's) or 1 (dark, still dark).
+    config = (SCRIPT.parent.parent / "site" / "mkdocs.yml").read_text()
+    assert re.findall(r'- media: "([^"]+)"', config) == [
+        "(prefers-color-scheme)",
+        "(prefers-color-scheme: dark)",
+        "(prefers-color-scheme: light)",
+    ]

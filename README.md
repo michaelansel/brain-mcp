@@ -208,6 +208,9 @@ BRAIN_MCP_POST_COMMIT_CMD=/path/to/brain-mcp/scripts/build-site.sh
   `python3 scripts/rum-report.py [--days 7]`. It reports how pages were
   served, time to first paint by how they were served, which way they were
   opened, and how much each day's syncs downloaded.
+- **Light and dark.** The site follows the device's setting, and changes with
+  it while a page is open. The switch in the header goes from that to always
+  dark, then always light; each device remembers its own choice.
 - **Tabs, no sidebar.** The tabs are the folders named in `site/nav.yml`; the
   landing page's "Everything" lists every top-level folder and note, tabbed or
   not. There is no navigation sidebar (on a phone, the ☰ drawer): Material
